@@ -4,7 +4,9 @@ Issue: [#732](https://github.com/xflops/flame/issues/732).
 Specification: [FS.md](FS.md).
 
 Implementation is organized into five phases. Phase 1 foundations are
-implemented; later phases remain pending. Session Manager owns volume lifecycle
+implemented. Phase 2 adds lifecycle operations and mandatory real-NFS CSI
+E2E coverage; runtime mounts and transfers remain pending. Session Manager owns
+volume lifecycle
 and uses its session/executor state rather than a separate consumer registry.
 The object-cache process hosts VolumeService. FEM mounts/unmounts during session
 bind/unbind while
@@ -50,10 +52,8 @@ configuration without enabling CSI operations or volume-backed execution.
 - Carry optional empty-default maps through core session/context schemas in
   Python and Rust. Update in-repository public-struct callers and document Rust
   source compatibility. Do not add sandbox convenience APIs or file clients yet.
-- Fail closed in both core SDKs before RPC and at the server on nonempty session
-  mount requests, including calls to older servers that ignore unknown protobuf
-  fields, until subsequent phases implement authorization, provisioning and
-  runtime support; schemas alone must not silently ignore requested volumes.
+- Carry mount maps through SDK and server requests without temporary phase-based
+  feature-availability guards. All phases ship within the same release.
 
 **Completion checkpoint:** configuration and protocol roundtrips pass, old
 session/executor records load with empty mount state, volume records survive
@@ -69,9 +69,69 @@ integration or deployed CSI functionality is claimed by this phase.
 
 ## Phase 2: Volume lifecycle
 
-**Status:** Pending.
+**Status:** Implemented; real-NFS acceptance runs in the dedicated CI job.
+Runtime session mounts and file transfers are implemented in later phases of
+the same release; temporary feature-availability checks are not added.
 
-- Add Session Manager volume CRUD, authorization and stable public request
+Frontend CreateVolume/GetVolume/ListVolumes/DeleteVolume use canonical names.
+Create persists immutable attributes/UUID and returns Provisioning; matching
+retries return the existing operation and differing attributes conflict.
+Delete checks use, persists Deleting and acknowledges acceptance. GetVolume
+reports readiness/events; NotFound reports completed deletion. RPC acceptance
+does not wait for CSI, and read/list remain available while the driver is down.
+The supervised VolumeManager worker alone performs CSI, finishing each pass
+before the next and handling volumes with bounded parallelism. A delete request
+during CreateVolume must preserve Deleting when the worker saves the reply.
+
+Storage follows the session/executor resource-pointer pattern: `VolumePtr` is
+`MutexPtr<Volume>`, cached by name and loaded on startup. Guards stay within short
+metadata blocks. Session and volume maps use `AsyncPtr`, with actual map guards
+covering metadata checks, persistence and cache publication. There is no separate
+session_admission lock; operations needing both maps lock sessions before
+volumes. Storage getters and snapshot loading are async; scheduler snapshots
+and filters stay synchronous. No map guard spans CSI. Storage keeps volume CRUD:
+`create_volume` handles idempotent creation, `update_volume` writes metadata, and
+`update_volume_state` changes lifecycle state. Failed writes update only their
+affected cached resource from persisted metadata. Controller builds its
+scheduling cache from Storage, like sessions. Session/executor persistence
+does not validate volume readiness. The always-enabled VolumePlugin rejects
+missing or non-Ready volumes for allocation and binding using snapshots only.
+There is no custom VolumeEntry, cache-state
+framework or lifecycle-lock registry. Metadata errors reconcile durable state
+using the existing resource update pattern; deletion retries must confirm the
+durable Deleting commit before backend cleanup. Events remain in EventManager.
+
+The canonical CSI driver identity is persisted before CreateVolume. Unix and
+TCP endpoints negotiate Identity/Controller readiness and capabilities with
+bounded deadlines. The first profile requires shared filesystem create/delete
+without attachment or topology. Strict readiness validation precedes READY;
+deletion-only recovery can retrieve a handle even if the created volume failed
+readiness checks. DELETING remains durable until DeleteVolume confirms success.
+CSI lifecycle errors become UUID-scoped events, not metadata error fields.
+
+Volume CRUD relies on the existing FE authentication and transport configuration,
+like application/session APIs. It adds no volume-only client-certificate guard,
+TLS policy or status mapper. ListVolumes uses VolumeFilter and Storage's shared
+Page/pagination path; handlers only convert requests and responses.
+
+Session admission and executor mount publication serialize with the eligibility
+check and DELETING commit. Open, suspending and suspended sessions block deletion;
+closed sessions alone do not. Any executor mount map, including a pending bind,
+cleared session ID, disconnected worker or unresolved cleanup, blocks deletion.
+Executor GC preserves such records and restart does not reset pending mounts to
+Idle. Map guards are released before CSI I/O. Runtime mount/unmount
+cleanup is implemented in Phase 3; request paths carry volume maps without
+phase-based rejection.
+
+NFS CSI Lifecycle E2E runs an official pinned driver against a real Linux NFS
+export without kubelet. It exercises frontend TLS, CRUD, aliases/conflicts,
+actual backend
+directories, and lost successful Create/Delete replies followed by Session
+Manager restart and reconciliation. The job fails explicitly on missing
+NFS/mount capability or failed native-package prerequisites and gates release
+publication. See [fixture details](../../../ci/storage/README.md).
+
+- Add Session Manager volume CRUD using FE authentication and stable public request
   identity. Negotiate CSI identity/capabilities, persist intent before side
   effects and reconcile lost Create/Delete responses with original identities.
 - Record provisioning/deletion failures through the volume event API initialized
@@ -80,7 +140,7 @@ integration or deployed CSI functionality is claimed by this phase.
 - Serialize session references and pending executor binds with volume deletion.
   Extend the existing state model so unknown worker/cleanup state survives GC
   and blocks deletion, without a consumer registry or FEM-to-storage lease RPCs.
-- Keep volume-backed execution disabled until Phase 3 runtime support is ready.
+- Implement runtime mounting in Phase 3 without temporary release-phase guards.
 
 **Completion checkpoint:** provision/recover/delete through a real or controlled
 CSI endpoint; prove duplicate-name/request handling and deletion rejection for
@@ -91,10 +151,11 @@ open sessions, pending binds and unresolved executor cleanup.
 **Status:** Pending. Highest architecture risk: runtime mount updates in retained
 service instances.
 
-- Replace Phase 1 rejection guards with negotiated server/runtime capability
-  checks before enabling nonempty mounts, retaining safe rejection of old peers.
-- Add snapshot-only VolumePlugin checks for readiness, topology, identity and
-  runtime capabilities. No network or CSI calls inside filter hooks.
+- Complete runtime mount integration for the existing SDK/server request paths.
+  No temporary feature-availability or inter-phase negotiation guards are needed;
+  all phases ship in the same release.
+- Extend the existing snapshot-only VolumePlugin readiness checks with topology,
+  identity and runtime capabilities. No network or CSI calls inside filter hooks.
 - Add FEM journals and runtime adapters. First prepare the instance/namespace,
   then publish/install mounts before session entry and task admission. Rebind
   reuses the instance only after previous mount cleanup is confirmed.
@@ -145,7 +206,8 @@ work, and cache GC cannot interrupt ordinary active operations.
 
 - Extend .github/workflows/e2e.yaml fast and SDK suites, including Rust core
   without optional macros. Preserve existing object and compute coverage.
-- Add a required Linux real-NFS CSI job with disposable exports, pinned images,
+- Extend the Phase 2 required Linux real-NFS CSI lifecycle job to cover runtime
+  mounts and transfers, retaining disposable exports, pinned images,
   explicit mount privileges/propagation, bounded readiness waits, failure logs
   and unconditional cleanup. Test fully standalone services without kubelet.
 - Cover Rust/Python interoperability, flmrun/custom services and Python sandbox
@@ -163,8 +225,10 @@ with cross-SDK integrity, restart, permission and lifecycle evidence. See
 
 Reject if any referencing session is open or any executor still has pending,
 active or cleanup-uncertain mount use. Do not retire executors automatically.
-Once eligible, mark DELETING against new references/binds and file operations,
-call CSI DeleteVolume and retain metadata for uncertain-result reconciliation.
+Once eligible, persist DELETING; the scheduler rejects allocation/binding for
+that status. References can be persisted independently of readiness. The worker
+rechecks session/executor use before CSI DeleteVolume, including references
+created after the delete request, and retains metadata for uncertain results.
 The object-cache transfer service is not a deletion barrier. Active transfers
 may race deletion and fail, partly progress or finish; no drain acknowledgment,
 transfer consumer registry or prior cache unmount is required. SDK writes are

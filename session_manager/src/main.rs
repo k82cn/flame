@@ -24,6 +24,7 @@ mod model;
 mod notify;
 mod provider;
 mod scheduler;
+mod volumes;
 use common::storage;
 
 // The frontend, the backend (executor managers and their heartbeats) and the scheduler each run
@@ -120,6 +121,7 @@ async fn main() -> Result<(), FlameError> {
     storage.load_data().await?;
 
     let controller = controller::new_ptr(storage.clone());
+    let volumes = std::sync::Arc::new(crate::volumes::VolumeManager::new(controller.clone()));
     let application_manager = applications::ApplicationManager::new(controller.clone(), storage);
 
     // Resume durable application removals before configured applications are
@@ -164,6 +166,12 @@ async fn main() -> Result<(), FlameError> {
         handlers.push(handler);
     }
 
+    // CSI lifecycle reconciliation resumes persisted intent independently of clients.
+    {
+        let volumes = volumes.clone();
+        handlers.push(tokio::spawn(async move { volumes.run().await }));
+    }
+
     // History cleanup is supervised and runs its blocking I/O outside task runtimes.
     {
         let controller = controller.clone();
@@ -184,9 +192,10 @@ async fn main() -> Result<(), FlameError> {
     // Start apiserver frontend task.
     {
         let controller = controller.clone();
+        let volumes = volumes.clone();
         let ctx = ctx.clone();
         let handler = spawn_runtime("frontend", threads.frontend, async move {
-            let apiserver = apiserver::new_frontend(controller);
+            let apiserver = apiserver::new_frontend(controller, volumes);
             apiserver.run(ctx).await
         });
         handlers.push(handler);
@@ -197,7 +206,7 @@ async fn main() -> Result<(), FlameError> {
         let controller = controller.clone();
         let ctx = ctx.clone();
         let handler = spawn_runtime("backend", threads.backend, async move {
-            let apiserver = apiserver::new_backend(controller);
+            let apiserver = apiserver::new_backend(controller, volumes);
             apiserver.run(ctx).await
         });
         handlers.push(handler);

@@ -24,12 +24,14 @@ use rpc::flame::v1::backend_server::BackendServer;
 use rpc::flame::v1::frontend_server::FrontendServer;
 
 use crate::controller::ControllerPtr;
+use crate::volumes::VolumeManager;
 use crate::{FlameError, FlameThread};
 
 mod backend;
 mod frontend;
 
 const DEFAULT_PORT: u16 = 8080;
+
 /// Bind to the selected local IP using the endpoint port plus the listener's
 /// shift: zero for frontend, one for backend.
 fn bind_address(ctx: &FlameClusterContext, port_shift: u16) -> Result<SocketAddr, FlameError> {
@@ -62,6 +64,7 @@ fn bind_address(ctx: &FlameClusterContext, port_shift: u16) -> Result<SocketAddr
 #[derive(Clone)]
 pub struct Flame {
     controller: ControllerPtr,
+    volumes: Arc<VolumeManager>,
     /// Cluster-wide default `resreq` (from `cluster.resreq`
     /// in `flame-cluster.yaml`), used by the frontend when a session spec
     /// supplies no explicit `resreq`. The backend service does not need this
@@ -69,16 +72,26 @@ pub struct Flame {
     cluster_default_resreq: Option<ResourceRequirement>,
 }
 
-pub fn new_frontend(controller: ControllerPtr) -> Arc<dyn FlameThread> {
-    Arc::new(FrontendRunner { controller })
+pub fn new_frontend(
+    controller: ControllerPtr,
+    volumes: Arc<VolumeManager>,
+) -> Arc<dyn FlameThread> {
+    Arc::new(FrontendRunner {
+        controller,
+        volumes,
+    })
 }
 
-pub fn new_backend(controller: ControllerPtr) -> Arc<dyn FlameThread> {
-    Arc::new(BackendRunner { controller })
+pub fn new_backend(controller: ControllerPtr, volumes: Arc<VolumeManager>) -> Arc<dyn FlameThread> {
+    Arc::new(BackendRunner {
+        controller,
+        volumes,
+    })
 }
 
 struct FrontendRunner {
     controller: ControllerPtr,
+    volumes: Arc<VolumeManager>,
 }
 
 #[async_trait::async_trait]
@@ -89,6 +102,7 @@ impl FlameThread for FrontendRunner {
 
         let frontend_service = Flame {
             controller: self.controller.clone(),
+            volumes: self.volumes.clone(),
             cluster_default_resreq: ctx.cluster.resreq.clone(),
         };
 
@@ -115,6 +129,7 @@ impl FlameThread for FrontendRunner {
 
 struct BackendRunner {
     controller: ControllerPtr,
+    volumes: Arc<VolumeManager>,
 }
 
 #[async_trait::async_trait]
@@ -125,6 +140,7 @@ impl FlameThread for BackendRunner {
 
         let backend_service = Flame {
             controller: self.controller.clone(),
+            volumes: self.volumes.clone(),
             // Backend never resolves session resreq — it serves executor-side
             // RPCs only. Always `None` here.
             cluster_default_resreq: None,

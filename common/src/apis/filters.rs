@@ -403,6 +403,53 @@ impl TryFrom<rpc::ListApplicationsRequest> for ApplicationFilter {
     }
 }
 
+/// Filter for listing named volumes.
+#[derive(Clone)]
+pub struct VolumeFilter {
+    /// Exact canonical volume names; `None` matches all and an empty list none.
+    pub names: Option<Vec<String>>,
+    /// Selects one ordered page. `None` returns all matching records.
+    pub paging: Option<Paging>,
+}
+
+impl VolumeFilter {
+    /// Creates a filter that returns every volume.
+    pub const fn new() -> Self {
+        Self {
+            names: None,
+            paging: None,
+        }
+    }
+
+    /// Returns one ordered page of matching metadata.
+    pub const fn with_paging(mut self, page: Paging) -> Self {
+        self.paging = Some(page);
+        self
+    }
+}
+
+impl Default for VolumeFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TryFrom<rpc::ListVolumesRequest> for VolumeFilter {
+    type Error = FlameError;
+
+    fn try_from(request: rpc::ListVolumesRequest) -> Result<Self, Self::Error> {
+        let names = request
+            .names
+            .iter()
+            .map(|name| super::normalize_volume_name(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            names: (!names.is_empty()).then_some(names),
+            paging: Some(Paging::try_from(request.paging)?),
+        })
+    }
+}
+
 /// Filter for listing nodes. Nodes have no other selectors.
 pub struct NodeFilter {
     /// Exact node names.

@@ -145,12 +145,36 @@ volume after a lost Create response; different attributes report a conflict.
 Compare the immutable attributes directly rather than storing a separate
 request fingerprint.
 
-All operations require authenticated server-side authorization at volume level.
+Volume management relies on the FE authentication and authorization path,
+following the existing application/session APIs.
 Transfer requests carry neither session identity nor generation. Sandbox mount
 read_only applies to the mounted application filesystem, not file API authority.
 A caller with volume write permission can use PutFile even when its sandbox
 mount is read-only. Backend/resource-wide read-only policy still prohibits writes.
 Fail closed when authority is unavailable.
+
+#### Phase 2 lifecycle RPCs and authority
+
+Session Manager exposes CreateVolume(attributes), GetVolume(name),
+ListVolumes(names, paging) and DeleteVolume(name). Create/Get return Volume;
+List returns VolumeList with paging, and Delete returns the existing Result.
+Create acknowledges persisted Provisioning intent; Delete acknowledges persisted
+Deleting intent. These responses do not wait for CSI completion. GetVolume exposes
+readiness/events, and NotFound indicates completed deletion. Matching Create
+retries preserve the original UUID. VolumeManager is the sole CSI caller; API
+handlers request state transitions, following application lifecycle management.
+Deletion of an absent name succeeds. Volume errors use the shared
+FlameError-to-gRPC status mapping, matching other frontend resources.
+Read/list remain available when CSI is disconnected. A supervised reconciler
+retries pending create/delete operations after restart. Controller identity
+must match the durable driver_name before provisioning or deleting data.
+
+Volume CRUD uses the same FE authentication and transport configuration as
+other resources. It does not add volume-specific certificate checks or a
+separate TLS listener policy. ListVolumes constructs VolumeFilter and receives
+a Page from storage through the controller, using the shared pagination utility.
+Core SDK CRUD convenience methods arrive in Phase 4; the generated frontend
+protocol is available for direct gRPC clients in Phase 2.
 
 #### Rust SDK core support
 
@@ -381,10 +405,11 @@ lifecycle. NFS directory provisioning does not establish hard capacity quotas.
 
 Keep service instances application/executor scoped across sessions. Mounts are
 session scoped. Rebinding may change volume maps only after previous unbind
-cleanup succeeds. Existing calls without volumes remain compatible. Older peers
-and unsupported runtime adapters must reject requested volume semantics instead
-of ignoring them. Protocol/version compatibility needs explicit capability
-negotiation. Cached objects retain their current keys, format and GC behavior;
+cleanup succeeds. Existing calls without volumes remain compatible. All volume
+phases ship in the same release, without temporary SDK/server feature gates or
+inter-phase version negotiation. Actual CSI capabilities and lifecycle safety
+are still validated. Unsupported runtime adapters report their unsupported mount
+semantics. Cached objects retain their current keys, format and GC behavior;
 volume files are regular persistent files outside the object GC namespace.
 
 ## 3. Implementation Detail
@@ -497,6 +522,25 @@ needed. Immutable normalized attributes provide
 retry compatibility without a stored request fingerprint. Later capability,
 topology or secret-reference requirements can extend this model when needed.
 
+Session Manager stores a name-keyed map of `VolumePtr = MutexPtr<Volume>`, matching
+session/executor metadata. Startup loads persisted records; get/list clone cached
+resources and read events through EventManager. Pointer guards stay within short
+metadata blocks and never span CSI. Storage's session and volume maps use
+`AsyncPtr`; each map guard covers its metadata check, persistence and cache
+publication. There is no separate session_admission lock. Operations needing
+both maps lock sessions before volumes. Storage getters and snapshot loading
+are async; controller scheduling views and filter decisions stay synchronous.
+Storage retains volume CRUD and persistence; Controller builds its scheduling
+cache from Storage just as it does for sessions. Storage session/executor CRUD
+persists mount references without checking volume readiness. An always-enabled
+VolumePlugin checks missing/non-Ready volumes in the scheduling snapshot before
+allocation or binding, without contacting Storage or CSI from filter hooks.
+There is no VolumeEntry, placeholder/cache-state framework, or operation-lock
+registry. The single manager worker finishes each reconciliation pass before
+starting the next, processing each volume at most once per pass. If deletion
+arrives during provisioning, the worker saves the returned handle while
+preserving Deleting, so the next pass can complete cleanup.
+
 SessionSpec retains resolved volume references and effective mount requirements.
 Executor.volumes reuses the same name-keyed VolumeMount map as session
 requirements. The existing executor lifecycle tracks bind/unbind progress; keep
@@ -606,9 +650,14 @@ Deletion does not close sessions, retire executors or wait for them to release
 storage. Callers retry after normal cleanup. Unknown worker state blocks
 eligibility; heartbeat expiry and record removal are not unmount confirmation.
 
-Serialize eligibility with new session references and bind commits. Once
-eligible, persist DELETING before CSI DeleteVolume and reject new binds and file
-access. Reconcile uncertain provisioning first to recover its handle. Retain
+Serialize the deletion-use check and DELETING commit with session reference
+changes. Reject the delete request if any non-closed session uses the volume,
+or any executor retains unresolved mount use. Session references may still be
+stored while a volume is pending; scheduler status checks prevent non-Ready
+volumes from being allocated or bound. The worker rechecks usage before backend
+cleanup, including references added after deletion was requested. Once eligible,
+persist DELETING before CSI DeleteVolume and reject new binds and file access.
+Reconcile uncertain provisioning first to recover its handle. Retain
 metadata/tombstones until confirmed Controller deletion; retry uncertain results
 with the original identity. Exact cross-session close versus in-flight bind
 ordering must be covered by the state transition contract.

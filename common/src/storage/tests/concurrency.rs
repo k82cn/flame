@@ -15,6 +15,7 @@ limitations under the License.
 use super::*;
 use crate::storage::engine::Engine;
 use bytes::Bytes;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Default)]
 struct Gate {
@@ -28,16 +29,43 @@ struct ControlledEngine {
     resume_gate: Option<Arc<Gate>>,
     detail_gate: Option<Arc<Gate>>,
     delete_gate: Option<Arc<Gate>>,
+    executor_delete_gate: Option<Arc<Gate>>,
+    volume_faults: Option<Arc<VolumeFaults>>,
 }
+#[derive(Default)]
+struct VolumeFaults {
+    reads: AtomicUsize,
+    fail_reads: AtomicBool,
+    fail_update_after_commit: AtomicBool,
+    create_gate: Option<Arc<Gate>>,
+    update_gate: Option<Arc<Gate>>,
+    delete_gate: Option<Arc<Gate>>,
+}
+
 #[async_trait::async_trait]
 impl Engine for ControlledEngine {
     async fn create_volume(
         &self,
         volume: &crate::apis::Volume,
     ) -> Result<crate::apis::Volume, FlameError> {
-        self.inner.create_volume(volume).await
+        let stored = self.inner.create_volume(volume).await?;
+        if let Some(gate) = self
+            .volume_faults
+            .as_ref()
+            .and_then(|faults| faults.create_gate.as_ref())
+        {
+            gate.started.notify_one();
+            gate.release.notified().await;
+        }
+        Ok(stored)
     }
     async fn get_volume(&self, name: &str) -> Result<Option<crate::apis::Volume>, FlameError> {
+        if let Some(faults) = &self.volume_faults {
+            faults.reads.fetch_add(1, Ordering::SeqCst);
+            if faults.fail_reads.load(Ordering::SeqCst) {
+                return Err(FlameError::Storage("injected volume read failure".into()));
+            }
+        }
         self.inner.get_volume(name).await
     }
     async fn find_volumes(&self) -> Result<Vec<crate::apis::Volume>, FlameError> {
@@ -47,10 +75,33 @@ impl Engine for ControlledEngine {
         &self,
         volume: &crate::apis::Volume,
     ) -> Result<crate::apis::Volume, FlameError> {
-        self.inner.update_volume(volume).await
+        let stored = self.inner.update_volume(volume).await?;
+        if let Some(faults) = &self.volume_faults {
+            if let Some(gate) = &faults.update_gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
+            if faults
+                .fail_update_after_commit
+                .swap(false, Ordering::SeqCst)
+            {
+                return Err(FlameError::Storage(
+                    "injected post-commit volume update failure".into(),
+                ));
+            }
+        }
+        Ok(stored)
     }
     async fn delete_volume(&self, name: &str, id: &str, revision: u64) -> Result<(), FlameError> {
         self.inner.delete_volume(name, id, revision).await?;
+        if let Some(gate) = self
+            .volume_faults
+            .as_ref()
+            .and_then(|faults| faults.delete_gate.as_ref())
+        {
+            gate.started.notify_one();
+            gate.release.notified().await;
+        }
         if self.delete_error {
             return Err(FlameError::Storage(
                 "injected post-commit volume delete failure".into(),
@@ -227,6 +278,10 @@ impl Engine for ControlledEngine {
         self.inner.update_executor_state(id, state).await
     }
     async fn delete_executor(&self, id: &ExecutorID) -> Result<(), FlameError> {
+        if let Some(gate) = &self.executor_delete_gate {
+            gate.started.notify_one();
+            gate.release.notified().await;
+        }
         self.inner.delete_executor(id).await
     }
     async fn find_executors(&self, node: Option<&str>) -> Result<Vec<Executor>, FlameError> {
@@ -243,6 +298,8 @@ pub(super) fn fail_after_volume_delete(inner: EnginePtr) -> EnginePtr {
         resume_gate: None,
         detail_gate: None,
         delete_gate: None,
+        executor_delete_gate: None,
+        volume_faults: None,
     })
 }
 
@@ -277,6 +334,8 @@ async fn post_commit_close_failure_still_publishes_closed_metadata_and_frees_cap
         resume_gate: None,
         detail_gate: None,
         delete_gate: None,
+        executor_delete_gate: None,
+        volume_faults: None,
     });
     assert!(storage.close_session("old".into()).await.is_err());
     let closed = storage.get_session("old".into()).await.unwrap();
@@ -309,6 +368,8 @@ async fn resume_is_not_visible_to_launch_observers_before_commit() {
         resume_gate: Some(gate.clone()),
         detail_gate: None,
         delete_gate: None,
+        executor_delete_gate: None,
+        volume_faults: None,
     });
     let storage = Arc::new(storage);
     let resuming = {
@@ -442,6 +503,8 @@ async fn blocked_delete_serializes_removers_and_same_id_recreation() {
         resume_gate: None,
         detail_gate: None,
         delete_gate: Some(gate.clone()),
+        executor_delete_gate: None,
+        volume_faults: None,
     });
     let storage = Arc::new(storage);
     let deleting = {
@@ -529,6 +592,8 @@ async fn cancelled_removal_releases_admission_and_retains_cache_for_retry() {
         resume_gate: None,
         detail_gate: None,
         delete_gate: Some(gate.clone()),
+        executor_delete_gate: None,
+        volume_faults: None,
     });
     let storage = Arc::new(storage);
     let removing = {
@@ -578,6 +643,8 @@ async fn failed_removal_releases_locks_and_old_pointer_cannot_delete_recreation(
         resume_gate: None,
         detail_gate: None,
         delete_gate: None,
+        executor_delete_gate: None,
+        volume_faults: None,
     });
     assert!(storage.delete_session(&pointer).await.is_err());
     assert!(Arc::ptr_eq(
@@ -591,4 +658,495 @@ async fn failed_removal_releases_locks_and_old_pointer_cannot_delete_recreation(
     assert!(storage.delete_session(&pointer).await.is_err());
     assert!(storage.stale_session(&pointer).await.is_err());
     assert!(storage.get_session("retry".into()).await.is_ok());
+}
+
+async fn executor_fixture(storage: &Storage) -> Executor {
+    storage
+        .create_session(SessionAttributes {
+            resreq: Some(crate::apis::ResourceRequirement::default()),
+            ..attributes("mount-race-session")
+        })
+        .await
+        .unwrap();
+    storage
+        .register_node(&Node {
+            name: "mount-race-node".into(),
+            state: NodeState::Ready,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    storage
+        .create_executor("mount-race-node".into(), "mount-race-session".into())
+        .await
+        .unwrap()
+}
+
+fn executor_mounts() -> HashMap<String, crate::apis::VolumeMount> {
+    HashMap::from([(
+        "workspace".into(),
+        crate::apis::VolumeMount {
+            mount_path: "/data".into(),
+            read_only: false,
+        },
+    )])
+}
+
+#[tokio::test]
+async fn executor_delete_serializes_with_new_mount_use_without_resurrection() {
+    // Exercise both durable records and the non-durable engine, which otherwise
+    // accepts an executor update without checking whether it still exists.
+    let directory = tempfile::tempdir().unwrap();
+    for url in [
+        "none".to_string(),
+        format!("fs://{}", directory.path().display()),
+    ] {
+        let context = FlameClusterContext {
+            cluster: crate::ctx::FlameCluster {
+                storage: url,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut storage = (*new_ptr(&context).await.unwrap()).clone();
+        let mut executor = executor_fixture(&storage).await;
+        let id = executor.id.clone();
+        let original = storage.engine.clone();
+        let gate = Arc::new(Gate::default());
+        storage.engine = Arc::new(ControlledEngine {
+            inner: original.clone(),
+            close_error: false,
+            delete_error: false,
+            resume_gate: None,
+            detail_gate: None,
+            delete_gate: None,
+            executor_delete_gate: Some(gate.clone()),
+            volume_faults: None,
+        });
+        let storage = Arc::new(storage);
+        let deleting = {
+            let storage = storage.clone();
+            let id = id.clone();
+            tokio::spawn(async move { storage.delete_executor(id).await })
+        };
+        gate.started.notified().await;
+        assert!(
+            storage.sessions.try_lock().is_err(),
+            "deletion released admission between its mount check and engine commit"
+        );
+        executor.volumes = executor_mounts();
+        // Poll the actual update exactly once. It must wait on admission rather
+        // than publishing new mount use after deletion checked the empty map.
+        let mut updating = std::pin::pin!(storage.update_executor(&executor));
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(updating.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(lock_ptr!(storage.get_executor_ptr(id.clone()).unwrap())
+            .unwrap()
+            .volumes
+            .is_empty());
+        gate.release.notify_one();
+        deleting.await.unwrap().unwrap();
+        assert!(matches!(updating.await, Err(FlameError::NotFound(_))));
+        assert!(matches!(
+            storage.get_executor_ptr(id.clone()),
+            Err(FlameError::NotFound(_))
+        ));
+        assert!(original.get_executor(&id).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn executor_mount_update_wins_before_delete_and_preserves_cleanup_evidence() {
+    let storage = storage().await;
+    let mut executor = executor_fixture(&storage).await;
+    executor.volumes = executor_mounts();
+    storage.update_executor(&executor).await.unwrap();
+    assert!(matches!(
+        storage.delete_executor(executor.id.clone()).await,
+        Err(FlameError::InvalidState(_))
+    ));
+    assert_eq!(
+        lock_ptr!(storage.get_executor_ptr(executor.id.clone()).unwrap())
+            .unwrap()
+            .volumes,
+        executor.volumes
+    );
+    executor.volumes.clear();
+    storage.update_executor(&executor).await.unwrap();
+    storage.delete_executor(executor.id.clone()).await.unwrap();
+    storage.delete_executor(executor.id.clone()).await.unwrap();
+    storage
+        .delete_executor("missing-executor".into())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn executor_delete_checks_unpublished_durable_mounts_and_remains_idempotent() {
+    let directory = tempfile::tempdir().unwrap();
+    let context = FlameClusterContext {
+        cluster: crate::ctx::FlameCluster {
+            storage: format!("fs://{}", directory.path().display()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let storage = new_ptr(&context).await.unwrap();
+    let mut executor = executor_fixture(&storage).await;
+    executor.volumes = executor_mounts();
+    storage.update_executor(&executor).await.unwrap();
+    // Simulate a persisted record whose cached pointer has not been published.
+    {
+        lock_ptr!(storage.executors).unwrap().remove(&executor.id);
+    }
+    assert!(matches!(
+        storage.delete_executor(executor.id.clone()).await,
+        Err(FlameError::InvalidState(_))
+    ));
+    assert_eq!(
+        storage
+            .engine
+            .get_executor(&executor.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .volumes,
+        executor.volumes
+    );
+    executor.volumes.clear();
+    storage.engine.update_executor(&executor).await.unwrap();
+    storage.delete_executor(executor.id.clone()).await.unwrap();
+    storage.delete_executor(executor.id.clone()).await.unwrap();
+    storage
+        .delete_executor("missing-executor".into())
+        .await
+        .unwrap();
+    assert!(storage
+        .engine
+        .get_executor(&executor.id)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+fn volume_request() -> crate::apis::Volume {
+    let mut volume = crate::apis::Volume::new(crate::apis::VolumeAttributes {
+        name: "workspace".into(),
+        driver: "nfs".into(),
+        parameters: HashMap::new(),
+        capacity_bytes: None,
+        read_only: false,
+    });
+    volume.state = crate::apis::VolumeState::Ready;
+    volume.driver_name = Some("nfs.csi.k8s.io".into());
+    volume.volume_handle = Some(format!("backend-{}", volume.id));
+    volume
+}
+
+async fn volume_storage(path: &std::path::Path) -> Storage {
+    let mut context = FlameClusterContext::default();
+    context.cluster.storage = format!("fs://{}", path.display());
+    (*new_ptr(&context).await.unwrap()).clone()
+}
+
+fn inject_volume_faults(storage: &mut Storage, faults: Arc<VolumeFaults>) {
+    storage.engine = Arc::new(ControlledEngine {
+        inner: storage.engine.clone(),
+        close_error: false,
+        delete_error: false,
+        resume_gate: None,
+        detail_gate: None,
+        delete_gate: None,
+        executor_delete_gate: None,
+        volume_faults: Some(faults),
+    });
+}
+
+#[tokio::test]
+async fn volume_metadata_reads_hit_cache_and_restart_loads_records() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut storage = volume_storage(directory.path()).await;
+    let stored = storage.create_volume(&volume_request()).await.unwrap();
+    let faults = Arc::new(VolumeFaults::default());
+    inject_volume_faults(&mut storage, faults.clone());
+    for _ in 0..3 {
+        assert_eq!(
+            storage.get_volume("WORKSPACE").await.unwrap().unwrap().id,
+            stored.id
+        );
+        assert_eq!(storage.find_volumes().await.unwrap().len(), 1);
+    }
+    assert_eq!(faults.reads.load(Ordering::SeqCst), 0);
+    let mut changed = stored;
+    changed.state = crate::apis::VolumeState::Deleting;
+    let changed = storage.update_volume(&changed).await.unwrap();
+    assert_eq!(
+        storage
+            .get_volume("workspace")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        changed.revision
+    );
+    assert_eq!(faults.reads.load(Ordering::SeqCst), 0);
+
+    let mut recovered = volume_storage(directory.path()).await;
+    let faults = Arc::new(VolumeFaults::default());
+    inject_volume_faults(&mut recovered, faults.clone());
+    recovered.load_data().await.unwrap();
+    let recovery_reads = faults.reads.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        assert_eq!(
+            recovered
+                .get_volume("workspace")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            crate::apis::VolumeState::Deleting
+        );
+        assert_eq!(recovered.find_volumes().await.unwrap().len(), 1);
+    }
+    assert_eq!(faults.reads.load(Ordering::SeqCst), recovery_reads);
+}
+
+#[tokio::test]
+async fn uncertain_volume_deletion_intent_stays_restrictive_until_durable_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut storage = volume_storage(directory.path()).await;
+    let volume = storage.create_volume(&volume_request()).await.unwrap();
+    let shared = storage.get_volume_ptr("workspace").await.unwrap();
+    let faults = Arc::new(VolumeFaults::default());
+    faults
+        .fail_update_after_commit
+        .store(true, Ordering::SeqCst);
+    faults.fail_reads.store(true, Ordering::SeqCst);
+    inject_volume_faults(&mut storage, faults.clone());
+    assert!(
+        matches!(storage.update_volume_state(&volume, crate::apis::VolumeState::Deleting).await, Err(FlameError::Storage(message)) if message == "injected post-commit volume update failure")
+    );
+    let cached = storage.get_volume("workspace").await.unwrap().unwrap();
+    assert_eq!(cached.state, crate::apis::VolumeState::Deleting);
+    assert_eq!(cached.revision, volume.revision);
+    assert!(Arc::ptr_eq(
+        &shared,
+        &storage.get_volume_ptr("WORKSPACE").await.unwrap()
+    ));
+    faults.fail_reads.store(false, Ordering::SeqCst);
+    // The stale cache version cannot authorize controller deletion. Retrying
+    // first reloads the committed record, then confirms durable intent.
+    assert!(matches!(
+        storage
+            .update_volume_state(&cached, crate::apis::VolumeState::Deleting)
+            .await,
+        Err(FlameError::VersionMismatch(_))
+    ));
+    let actual = storage.get_volume("workspace").await.unwrap().unwrap();
+    assert_eq!(actual.revision, volume.revision + 1);
+    let confirmed = storage
+        .update_volume_state(&actual, crate::apis::VolumeState::Deleting)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.state, crate::apis::VolumeState::Deleting);
+    assert_eq!(confirmed.revision, actual.revision + 1);
+}
+
+#[tokio::test]
+async fn cancelled_volume_metadata_commits_recover_after_restart() {
+    for operation in ["create", "update", "delete"] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut storage = volume_storage(directory.path()).await;
+        let volume = if operation == "create" {
+            volume_request()
+        } else {
+            storage.create_volume(&volume_request()).await.unwrap()
+        };
+        let gate = Arc::new(Gate::default());
+        let faults = Arc::new(VolumeFaults {
+            create_gate: (operation == "create").then(|| gate.clone()),
+            update_gate: (operation == "update").then(|| gate.clone()),
+            delete_gate: (operation == "delete").then(|| gate.clone()),
+            ..Default::default()
+        });
+        inject_volume_faults(&mut storage, faults);
+        let storage = Arc::new(storage);
+        let pending = {
+            let storage = storage.clone();
+            let mut volume = volume.clone();
+            tokio::spawn(async move {
+                match operation {
+                    "create" => storage.create_volume(&volume).await.map(|_| ()),
+                    "update" => {
+                        volume.state = crate::apis::VolumeState::Deleting;
+                        storage.update_volume(&volume).await.map(|_| ())
+                    }
+                    "delete" => {
+                        storage
+                            .delete_volume(volume.name(), volume.id(), volume.revision)
+                            .await
+                    }
+                    _ => unreachable!(),
+                }
+            })
+        };
+        gate.started.notified().await;
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        let recovered = volume_storage(directory.path()).await;
+        recovered.load_data().await.unwrap();
+        let actual = recovered.get_volume("workspace").await.unwrap();
+        if operation == "delete" {
+            assert!(actual.is_none());
+        } else {
+            let actual = actual.unwrap();
+            assert_eq!(actual.id, volume.id);
+            assert_eq!(
+                actual.state,
+                if operation == "update" {
+                    crate::apis::VolumeState::Deleting
+                } else {
+                    crate::apis::VolumeState::Ready
+                }
+            );
+            recovered
+                .record_event(
+                    EventScope::from(&actual),
+                    Event {
+                        code: 1,
+                        message: Some("recovered".into()),
+                        creation_time: Utc::now(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                recovered
+                    .get_volume("workspace")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .events
+                    .len(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_volume_lookups_do_not_reserve_cache_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = volume_storage(directory.path()).await;
+    for name in ["unknown", "reserved", "UNKNOWN"] {
+        assert!(storage.get_volume(name).await.unwrap().is_none());
+        assert!(matches!(
+            storage.get_volume_ptr(name).await,
+            Err(FlameError::NotFound(_))
+        ));
+    }
+    assert!(storage.volumes.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_volume_requests_share_one_plain_pointer_and_immutable_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = volume_storage(directory.path()).await;
+    let mut left = volume_request();
+    left.attributes.name = "WorkSpace".into();
+    left.state = crate::apis::VolumeState::Provisioning;
+    let mut right = left.clone();
+    right.id = uuid::Uuid::new_v4().to_string();
+    right.attributes.name = "WORKSPACE".into();
+    let (left, right) = tokio::join!(storage.create_volume(&left), storage.create_volume(&right));
+    assert_eq!(left.unwrap().id, right.unwrap().id);
+    let pointer = storage.get_volume_ptr("workspace").await.unwrap();
+    assert!(Arc::ptr_eq(
+        &pointer,
+        &storage.get_volume_ptr("WorkSpace").await.unwrap()
+    ));
+    let mut changed = lock_ptr!(pointer).unwrap().clone();
+    changed.attributes.read_only = true;
+    assert!(matches!(
+        storage.create_volume(&changed).await,
+        Err(FlameError::AlreadyExist(_))
+    ));
+    assert_eq!(storage.find_volumes().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn volume_state_update_preserves_metadata_and_cached_pointer() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = volume_storage(directory.path()).await;
+    let original = storage.create_volume(&volume_request()).await.unwrap();
+    let shared = storage.get_volume_ptr(original.name()).await.unwrap();
+    let updated = storage
+        .update_volume_state(&original, crate::apis::VolumeState::Failed)
+        .await
+        .unwrap();
+    assert_eq!(updated.state, crate::apis::VolumeState::Failed);
+    assert_eq!(updated.id, original.id);
+    assert_eq!(updated.attributes, original.attributes);
+    assert_eq!(updated.driver_name, original.driver_name);
+    assert_eq!(updated.volume_handle, original.volume_handle);
+    assert_eq!(updated.volume_context, original.volume_context);
+    assert_eq!(updated.capacity_bytes, original.capacity_bytes);
+    assert_eq!(updated.revision, original.revision + 1);
+    assert!(Arc::ptr_eq(
+        &shared,
+        &storage.get_volume_ptr(original.name()).await.unwrap()
+    ));
+    assert_eq!(
+        lock_ptr!(shared).unwrap().state,
+        crate::apis::VolumeState::Failed
+    );
+}
+
+#[tokio::test]
+async fn deleting_volume_state_serializes_new_session_references_through_commit() {
+    use std::future::Future;
+    let directory = tempfile::tempdir().unwrap();
+    let mut storage = volume_storage(directory.path()).await;
+    let volume = storage.create_volume(&volume_request()).await.unwrap();
+    let gate = Arc::new(Gate::default());
+    inject_volume_faults(
+        &mut storage,
+        Arc::new(VolumeFaults {
+            update_gate: Some(gate.clone()),
+            ..Default::default()
+        }),
+    );
+    let storage = Arc::new(storage);
+    let updating = {
+        let storage = storage.clone();
+        tokio::spawn(async move {
+            storage
+                .update_volume_state(&volume, crate::apis::VolumeState::Deleting)
+                .await
+        })
+    };
+    gate.started.notified().await;
+    let mut request = attributes("new-volume-reference");
+    request.volumes.insert(
+        "workspace".into(),
+        crate::apis::VolumeMount {
+            mount_path: "/data".into(),
+            read_only: false,
+        },
+    );
+    let mut creating = Box::pin(storage.create_session(request));
+    std::future::poll_fn(|context| {
+        assert!(creating.as_mut().poll(context).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    gate.release.notify_one();
+    assert_eq!(
+        updating.await.unwrap().unwrap().state,
+        crate::apis::VolumeState::Deleting
+    );
+    assert!(creating.await.unwrap().volumes.contains_key("workspace"));
 }

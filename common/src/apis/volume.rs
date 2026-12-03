@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::apis::Event;
 use crate::FlameError;
 
+pub type VolumePtr = stdng::MutexPtr<Volume>;
+
 /// A session's requested destination for one named volume.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeMount {
