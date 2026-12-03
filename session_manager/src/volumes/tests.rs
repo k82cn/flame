@@ -304,7 +304,7 @@ async fn concurrent_aliases_reserve_one_pointer_without_calling_csi() {
 }
 
 #[tokio::test]
-async fn invalid_requests_and_nondurable_storage_fail_before_backend_calls() {
+async fn invalid_requests_fail_before_backend_calls() {
     let backend = Arc::new(Backend::default());
     let directory = tempfile::tempdir().unwrap();
     let manager = setup(directory.path(), backend.clone()).await;
@@ -317,15 +317,39 @@ async fn invalid_requests_and_nondurable_storage_fail_before_backend_calls() {
         assert!(manager.create(invalid).await.is_err());
     }
     assert!(manager.list(None).await.unwrap().is_empty());
+    assert_eq!(backend.creates.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn none_storage_supports_volume_lifecycle_without_restart_recovery() {
+    let backend = Arc::new(Backend::default());
     let mut context = FlameClusterContext::default();
     context.cluster.storage = "none".into();
     let mut volatile = VolumeManager::new(crate::controller::new_ptr(
         common::storage::new_ptr(&context).await.unwrap(),
     ));
     volatile.drivers.insert("nfs".into(), backend.clone());
-    assert!(volatile.create(attrs("data")).await.is_err());
-    assert!(volatile.delete("data").await.is_err());
+    let original = volatile.create(attrs("data")).await.unwrap();
     assert_eq!(backend.creates.load(Ordering::SeqCst), 0);
+    volatile.reconcile_once().await.unwrap();
+    let ready = volatile.get("data").await.unwrap();
+    assert_eq!(ready.id, original.id);
+    assert_eq!(ready.state, VolumeState::Ready);
+    assert_eq!(volatile.list(None).await.unwrap().len(), 1);
+    assert_eq!(backend.creates.load(Ordering::SeqCst), 1);
+
+    let restarted = VolumeManager::new(crate::controller::new_ptr(
+        common::storage::new_ptr(&context).await.unwrap(),
+    ));
+    assert!(restarted.list(None).await.unwrap().is_empty());
+    // A new process forgets intent, not the external CSI resource.
+    assert!(backend.handles.lock().unwrap().contains_key(&original.id));
+
+    volatile.delete("data").await.unwrap();
+    volatile.reconcile_once().await.unwrap();
+    assert!(volatile.list(None).await.unwrap().is_empty());
+    assert_eq!(backend.deletes.load(Ordering::SeqCst), 1);
+    assert!(backend.handles.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

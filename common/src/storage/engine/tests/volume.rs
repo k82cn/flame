@@ -123,27 +123,195 @@ async fn corrupt_volume_record_is_not_silently_treated_as_missing() {
 }
 
 #[tokio::test]
-async fn nondurable_engine_rejects_every_volume_record_operation() {
+async fn none_volume_records_support_same_process_lifecycle_but_new_engines_are_empty() {
     let engine = connect("none").await.unwrap();
-    let record = record("workspace");
+    assert!(engine.find_volumes().await.unwrap().is_empty());
+    assert!(engine.get_volume("workspace").await.unwrap().is_none());
+    let mut request = record("workspace");
+    request.attributes.name = "WORKSPACE".into();
+    let original = engine.create_volume(&request).await.unwrap();
+    assert_eq!(original.name(), "workspace");
+    assert_eq!(
+        engine.get_volume("WORKSPACE").await.unwrap(),
+        Some(original.clone())
+    );
+    let mut changing = original.clone();
+    changing.state = VolumeState::Deleting;
+    let updated = engine.update_volume(&changing).await.unwrap();
+    assert_eq!(updated.revision, 2);
     assert!(matches!(
-        engine.create_volume(&record).await,
-        Err(FlameError::InvalidConfig(_))
+        engine.update_volume(&changing).await,
+        Err(FlameError::VersionMismatch(_))
     ));
     assert!(matches!(
-        engine.get_volume("workspace").await,
-        Err(FlameError::InvalidConfig(_))
+        engine
+            .delete_volume(original.name(), &original.id, original.revision)
+            .await,
+        Err(FlameError::VersionMismatch(_))
+    ));
+    assert_eq!(engine.find_volumes().await.unwrap(), vec![updated.clone()]);
+    engine
+        .delete_volume("WORKSPACE", &updated.id, updated.revision)
+        .await
+        .unwrap();
+    engine
+        .delete_volume(updated.name(), &updated.id, updated.revision)
+        .await
+        .unwrap();
+    assert!(engine.get_volume("workspace").await.unwrap().is_none());
+    let replacement = engine.create_volume(&record("workspace")).await.unwrap();
+    assert_ne!(replacement.id, original.id);
+    assert!(matches!(
+        engine.update_volume(&original).await,
+        Err(FlameError::VersionMismatch(_))
     ));
     assert!(matches!(
-        engine.find_volumes().await,
-        Err(FlameError::InvalidConfig(_))
+        engine
+            .delete_volume(original.name(), &original.id, replacement.revision)
+            .await,
+        Err(FlameError::VersionMismatch(_))
     ));
+    let restarted = connect("none").await.unwrap();
+    assert!(restarted.find_volumes().await.unwrap().is_empty());
+    assert!(restarted.get_volume("workspace").await.unwrap().is_none());
+    assert_eq!(
+        engine.get_volume("workspace").await.unwrap(),
+        Some(replacement)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn none_volume_creation_updates_and_deletes_are_atomic() {
+    let engine = connect("none").await.unwrap();
+    let mut creates = Vec::new();
+    for _ in 0..16 {
+        let engine = engine.clone();
+        creates.push(tokio::spawn(async move {
+            engine.create_volume(&record("workspace")).await
+        }));
+    }
+    let mut created = Vec::new();
+    for create in creates {
+        match create.await.unwrap() {
+            Ok(volume) => created.push(volume),
+            Err(error) => assert!(matches!(error, FlameError::AlreadyExist(_))),
+        }
+    }
+    assert_eq!(created.len(), 1);
+    let original = created.pop().unwrap();
+    let mut updates = Vec::new();
+    for _ in 0..16 {
+        let engine = engine.clone();
+        let mut volume = original.clone();
+        volume.state = VolumeState::Failed;
+        updates.push(tokio::spawn(
+            async move { engine.update_volume(&volume).await },
+        ));
+    }
+    let mut updated = Vec::new();
+    for update in updates {
+        match update.await.unwrap() {
+            Ok(volume) => updated.push(volume),
+            Err(error) => assert!(matches!(error, FlameError::VersionMismatch(_))),
+        }
+    }
+    assert_eq!(updated.len(), 1);
+    let current = updated.pop().unwrap();
+    assert_eq!(current.revision, 2);
+    let mut deletes = Vec::new();
+    for _ in 0..16 {
+        let engine = engine.clone();
+        let volume = current.clone();
+        deletes.push(tokio::spawn(async move {
+            engine
+                .delete_volume(volume.name(), &volume.id, volume.revision)
+                .await
+        }));
+    }
+    for delete in deletes {
+        delete.await.unwrap().unwrap();
+    }
+    assert!(engine.find_volumes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn none_volumes_validate_names_identity_revision_and_backend_immutability() {
+    let engine = connect("none").await.unwrap();
+    for invalid in ["", "../workspace", "/workspace", "a/b", ".hidden", "a\\b"] {
+        assert!(matches!(
+            engine.create_volume(&record(invalid)).await,
+            Err(FlameError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            engine.get_volume(invalid).await,
+            Err(FlameError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            engine.delete_volume(invalid, "id", 1).await,
+            Err(FlameError::InvalidConfig(_))
+        ));
+    }
+    let mut invalid = record("workspace");
+    invalid.revision = 2;
+    assert!(engine.create_volume(&invalid).await.is_err());
+    invalid.revision = 1;
+    invalid.id.clear();
+    assert!(engine.create_volume(&invalid).await.is_err());
+    invalid = record("workspace");
+    invalid.state = VolumeState::Ready;
+    assert!(engine.create_volume(&invalid).await.is_err());
+    let original = engine.create_volume(&record("workspace")).await.unwrap();
+    let mut duplicate = original.clone();
+    duplicate.attributes.name = "other".into();
     assert!(matches!(
-        engine.update_volume(&record).await,
-        Err(FlameError::InvalidConfig(_))
+        engine.create_volume(&duplicate).await,
+        Err(FlameError::AlreadyExist(_))
     ));
+    let mut resolved = original.clone();
+    resolved.state = VolumeState::Ready;
+    resolved.driver_name = Some("nfs.csi.k8s.io".into());
+    resolved.volume_handle = Some("opaque".into());
+    resolved.volume_context = [("share".into(), "/workspace".into())].into();
+    resolved.capacity_bytes = Some(2048);
+    resolved.events.push(crate::apis::Event {
+        code: 1,
+        message: None,
+        creation_time: chrono::Utc::now(),
+    });
+    let saved = engine.update_volume(&resolved).await.unwrap();
+    assert!(saved.events.is_empty());
+    let mut mutations = Vec::new();
+    let mut changed = saved.clone();
+    changed.attributes.read_only = true;
+    mutations.push(changed);
+    let mut changed = saved.clone();
+    changed.driver_name = None;
+    changed.state = VolumeState::Failed;
+    mutations.push(changed);
+    let mut changed = saved.clone();
+    changed.volume_handle = Some("replacement".into());
+    mutations.push(changed);
+    let mut changed = saved.clone();
+    changed.volume_context.clear();
+    mutations.push(changed);
+    let mut changed = saved.clone();
+    changed.capacity_bytes = Some(4096);
+    mutations.push(changed);
+    for changed in mutations {
+        assert!(matches!(
+            engine.update_volume(&changed).await,
+            Err(FlameError::InvalidConfig(_))
+        ));
+    }
+    assert_eq!(engine.get_volume("workspace").await.unwrap(), Some(saved));
+    let mut missing = record("missing");
     assert!(matches!(
-        engine.delete_volume(record.name(), &record.id, 1).await,
+        engine.update_volume(&missing).await,
+        Err(FlameError::NotFound(_))
+    ));
+    missing.attributes.capacity_bytes = Some(0);
+    assert!(matches!(
+        engine.create_volume(&missing).await,
         Err(FlameError::InvalidConfig(_))
     ));
 }

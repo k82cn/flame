@@ -175,14 +175,12 @@ impl Storage {
     }
 
     pub async fn load_data(&self) -> Result<(), FlameError> {
-        if self.context.cluster.storage != "none" {
-            for volume in self.engine.find_volumes().await? {
-                {
-                    let mut volumes = self.volumes.lock().await;
-                    volumes.insert(volume.name().to_string(), stdng::new_ptr(volume.clone()));
-                }
-                self.setup_volume_events(&volume).await;
+        for volume in self.engine.find_volumes().await? {
+            {
+                let mut volumes = self.volumes.lock().await;
+                volumes.insert(volume.name().to_string(), stdng::new_ptr(volume.clone()));
             }
+            self.setup_volume_events(&volume).await;
         }
         for metadata in self.engine.find_session_metadata().await? {
             let mut session = self.engine.get_session(metadata.id.clone()).await?;

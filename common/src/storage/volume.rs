@@ -111,9 +111,6 @@ impl Storage {
     }
 
     pub async fn find_volumes(&self) -> Result<Vec<Volume>, FlameError> {
-        if self.context.cluster.storage == "none" {
-            return self.engine.find_volumes().await;
-        }
         let shared = self
             .volumes
             .lock()

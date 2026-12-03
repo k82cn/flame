@@ -550,8 +550,12 @@ Cleanup information must
 survive session ID clearing, disconnect, executor-record GC and process restart.
 Retain unresolved cleanup metadata in the existing executor state model; do not
 infer unmount from missing records. Exact schema/GC integration remains to be
-defined before implementation. Durable volume support requires durable state;
-configuration with durability disabled must fail explicitly for these operations.
+defined before implementation. Filesystem storage provides durable volume state.
+The `none` backend supports volume CRUD and CSI reconciliation with memory-only
+metadata and events. UUID, revision and reference checks still apply within the
+process, but restart loses volume intent and backend identity. External CSI
+resources may survive that loss and require operator cleanup; use filesystem
+storage for restart-safe recovery. Process exit does not imply backend deletion.
 
 Cache/FEM local journals record publication identity, target, access mode and
 operation progress. Cache has no session binding or cache volume-binding record;

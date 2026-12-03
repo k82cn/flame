@@ -70,20 +70,10 @@ impl VolumeManager {
         Ok(Arc::new(CsiController::new(endpoint)?))
     }
 
-    fn require_durable(&self) -> Result<(), FlameError> {
-        if self.controller.storage().context().cluster.storage == "none" {
-            return Err(FlameError::InvalidConfig(
-                "volume lifecycle requires durable storage".into(),
-            ));
-        }
-        Ok(())
-    }
-
     pub(crate) async fn create(
         &self,
         mut attributes: VolumeAttributes,
     ) -> Result<Volume, FlameError> {
-        self.require_durable()?;
         attributes.name = normalize_volume_name(&attributes.name)?;
         if attributes
             .capacity_bytes
@@ -101,7 +91,6 @@ impl VolumeManager {
     }
 
     pub(crate) async fn get(&self, name: &str) -> Result<Volume, FlameError> {
-        self.require_durable()?;
         let name = normalize_volume_name(name)?;
         self.controller
             .get_volume(&name)
@@ -113,13 +102,11 @@ impl VolumeManager {
         &self,
         filter: Option<&common::apis::VolumeFilter>,
     ) -> Result<common::apis::Page<Volume>, FlameError> {
-        self.require_durable()?;
         self.controller.list_volumes(filter).await
     }
 
-    /// Acknowledge durable deletion intent; only the manager worker calls CSI.
+    /// Acknowledge deletion intent; only the manager worker calls CSI.
     pub(crate) async fn delete(&self, name: &str) -> Result<(), FlameError> {
-        self.require_durable()?;
         let name = normalize_volume_name(name)?;
         if let Some(volume) = self.controller.get_volume(&name).await? {
             self.controller
@@ -130,9 +117,6 @@ impl VolumeManager {
     }
 
     pub(crate) async fn reconcile_once(&self) -> Result<(), FlameError> {
-        if self.controller.storage().context().cluster.storage == "none" {
-            return Ok(());
-        }
         let volumes = self.controller.find_volumes().await?;
         let operations = stream::iter(
             volumes

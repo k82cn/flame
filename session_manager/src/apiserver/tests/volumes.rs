@@ -24,6 +24,66 @@ fn attributes(name: &str) -> VolumeAttributes {
     }
 }
 
+#[tokio::test]
+async fn none_storage_frontend_accepts_and_reads_volume_intent_without_csi() {
+    let mut context = common::ctx::FlameClusterContext::default();
+    context.cluster.storage = "none".into();
+    context
+        .cluster
+        .volumes
+        .insert("nfs".into(), "unix:///unused/controller.sock".into());
+    let controller = crate::controller::new_ptr(crate::storage::new_ptr(&context).await.unwrap());
+    let flame = Flame {
+        volumes: std::sync::Arc::new(crate::volumes::VolumeManager::new(controller.clone())),
+        controller,
+        cluster_default_resreq: None,
+    };
+    let created = Frontend::create_volume(
+        &flame,
+        Request::new(rpc::CreateVolumeRequest {
+            attributes: Some((&attributes("DATA")).into()),
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(created.state, rpc::VolumeState::Provisioning as i32);
+    assert!(created.volume_handle.is_none());
+    let read = Frontend::get_volume(
+        &flame,
+        Request::new(rpc::GetVolumeRequest {
+            name: "data".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(read.id, created.id);
+    let listed = Frontend::list_volumes(&flame, Request::new(rpc::ListVolumesRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.volumes.len(), 1);
+    Frontend::delete_volume(
+        &flame,
+        Request::new(rpc::DeleteVolumeRequest {
+            name: "data".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        flame
+            .controller
+            .get_volume("data")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        apis::VolumeState::Deleting
+    );
+}
+
 async fn service() -> (Flame, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let mut context = common::ctx::FlameClusterContext::default();

@@ -44,8 +44,9 @@ configuration without enabling CSI operations or volume-backed execution.
   The canonical registry key serializes creation in Flame-owned storage, and
   metadata writes use atomic rename. Use a short-held registry lock and
   per-volume read/write locks, matching sessions/executors; unrelated volumes
-  must not serialize behind one volume operation. Reject durable volume-record
-  operations on a non-durable backend. Names/aliases are 1–250 ASCII bytes,
+  must not serialize behind one volume operation. The `none` backend supports
+  the same volume metadata lifecycle in memory without restart persistence.
+  Names/aliases are 1–250 ASCII bytes,
   starting alphanumeric and containing only alphanumerics, dot, underscore or
   hyphen; this leaves room for the filesystem metadata suffix. Define
   session/executor mount maps without a separate binding or consumer registry.
@@ -99,14 +100,20 @@ missing or non-Ready volumes for allocation and binding using snapshots only.
 There is no custom VolumeEntry, cache-state
 framework or lifecycle-lock registry. Metadata errors reconcile durable state
 using the existing resource update pattern; deletion retries must confirm the
-durable Deleting commit before backend cleanup. Events remain in EventManager.
+Deleting record before backend cleanup (durable with filesystem storage).
+Events remain in EventManager.
 
 The canonical CSI driver identity is persisted before CreateVolume. Unix and
 TCP endpoints negotiate Identity/Controller readiness and capabilities with
 bounded deadlines. The first profile requires shared filesystem create/delete
 without attachment or topology. Strict readiness validation precedes READY;
 deletion-only recovery can retrieve a handle even if the created volume failed
-readiness checks. DELETING remains durable until DeleteVolume confirms success.
+readiness checks. DELETING remains recorded until DeleteVolume confirms success.
+With filesystem storage, intent and backend identity survive restart. With
+`cluster.storage: none`, metadata and events are memory-only and lost when the
+Session Manager exits; CSI resources are not automatically deleted on exit.
+Operators must clean up orphaned resources externally after a restart. Use
+filesystem storage when restart-safe retries or cleanup are required.
 CSI lifecycle errors become UUID-scoped events, not metadata error fields.
 
 Volume CRUD relies on the existing FE authentication and transport configuration,
